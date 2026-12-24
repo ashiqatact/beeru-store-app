@@ -3,10 +3,12 @@ package masterdata
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/beeru-store/app/backend/internal/auth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -105,9 +107,24 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, config Config) 
 	}
 	columns, args, placeholders := buildInsert(values)
 	query := `INSERT INTO ` + config.Table + ` (` + strings.Join(columns, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `) RETURNING id::text`
+	tx, err := h.pool.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "could not start record creation")
+		return
+	}
+	defer tx.Rollback(r.Context())
 	var id string
-	if err := h.pool.QueryRow(r.Context(), query, args...).Scan(&id); err != nil {
+	if err := tx.QueryRow(r.Context(), query, args...).Scan(&id); err != nil {
 		writeError(w, 400, "failed to create record")
+		return
+	}
+	if err := recordAudit(r, tx, config, id, "created"); err != nil {
+		slog.Error("failed to audit master record creation", "error", err, "table", config.Table, "record_id", id)
+		writeError(w, 500, "failed to audit record creation")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to save record")
 		return
 	}
 	writeJSON(w, 201, map[string]any{"id": id})
@@ -125,24 +142,76 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, config Config, 
 	}
 	sets, args := buildUpdate(values)
 	args = append(args, id)
-	command, err := h.pool.Exec(r.Context(),
+	tx, err := h.pool.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "could not start record update")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	command, err := tx.Exec(r.Context(),
 		`UPDATE `+config.Table+` SET `+strings.Join(sets, ",")+`, updated_at=now() WHERE id=$`+placeholder(len(args))+`::uuid AND deleted_at IS NULL`,
 		args...)
-	if err != nil || command.RowsAffected() != 1 {
+	if err != nil {
+		slog.Error("failed to update master record", "error", err, "table", config.Table, "record_id", id)
+		writeError(w, 500, "failed to update record")
+		return
+	}
+	if command.RowsAffected() != 1 {
 		writeError(w, 404, "record not found")
+		return
+	}
+	if err := recordAudit(r, tx, config, id, "updated"); err != nil {
+		slog.Error("failed to audit master record update", "error", err, "table", config.Table, "record_id", id)
+		writeError(w, 500, "failed to audit record update")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to save record update")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request, config Config, id string) {
-	command, err := h.pool.Exec(r.Context(),
+	tx, err := h.pool.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "could not start record deactivation")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	command, err := tx.Exec(r.Context(),
 		`UPDATE `+config.Table+` SET deleted_at=now(), updated_at=now() WHERE id=$1::uuid AND deleted_at IS NULL`, id)
-	if err != nil || command.RowsAffected() != 1 {
+	if err != nil {
+		slog.Error("failed to deactivate master record", "error", err, "table", config.Table, "record_id", id)
+		writeError(w, 500, "failed to deactivate record")
+		return
+	}
+	if command.RowsAffected() != 1 {
 		writeError(w, 404, "record not found")
 		return
 	}
+	if err := recordAudit(r, tx, config, id, "deactivated"); err != nil {
+		slog.Error("failed to audit master record deactivation", "error", err, "table", config.Table, "record_id", id)
+		writeError(w, 500, "failed to audit record deactivation")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to save record deactivation")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func recordAudit(r *http.Request, tx pgx.Tx, config Config, id, action string) error {
+	session, ok := auth.SessionFromContext(r.Context())
+	if !ok {
+		return errors.New("authenticated session is missing")
+	}
+	_, err := tx.Exec(r.Context(),
+		`INSERT INTO audit_events(actor_user_id,action,entity_type,entity_id,details)
+		 VALUES($1::uuid,$2,'master_data',$3::uuid,jsonb_build_object('table',$4::text))`,
+		session.UserID, action, id, config.Table)
+	return err
 }
 
 func decodeValues(r *http.Request, config Config) (map[string]any, error) {

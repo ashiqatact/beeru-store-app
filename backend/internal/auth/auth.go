@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -24,7 +27,7 @@ type Session struct {
 }
 
 type Manager struct {
-	pool     *pgxpool.Pool
+	pool *pgxpool.Pool
 }
 
 func New(pool *pgxpool.Pool) *Manager {
@@ -39,9 +42,14 @@ func (m *Manager) Login(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		`SELECT id::text, password_hash, active FROM users WHERE username=$1 AND deleted_at IS NULL`,
 		username,
 	).Scan(&userID, &passwordHash, &active)
-	if err != nil || !active || bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
-		m.recordLogin(ctx, nil, username, false, ipAddress, userAgent)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!active || bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil) {
+		if logErr := m.recordLogin(ctx, nil, username, false, ipAddress, userAgent); logErr != nil {
+			slog.Error("failed to record login attempt", "error", logErr)
+		}
 		return ErrInvalidCredentials
+	}
+	if err != nil {
+		return fmt.Errorf("look up login user: %w", err)
 	}
 
 	token, err := randomToken()
@@ -50,23 +58,34 @@ func (m *Manager) Login(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 	expiry := time.Now().Add(8 * time.Hour)
 	tokenHash := sha256.Sum256([]byte(token))
-	if _, err := m.pool.Exec(ctx, `INSERT INTO user_sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)`, userID, tokenHash[:], expiry); err != nil {
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO user_sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)`, userID, tokenHash[:], expiry); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET last_login_at=now(), updated_at=now() WHERE id=$1`, userID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 
+	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     "bru_session",
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int((8 * time.Hour).Seconds()),
 	})
-	if _, err := m.pool.Exec(ctx, `UPDATE users SET last_login_at=now(), updated_at=now() WHERE id=$1`, userID); err != nil {
-		return err
+	if err := m.recordLogin(ctx, &userID, username, true, ipAddress, userAgent); err != nil {
+		slog.Error("failed to record successful login", "error", err, "user_id", userID)
 	}
-	m.recordLogin(ctx, &userID, username, true, ipAddress, userAgent)
 	return nil
 }
 
@@ -77,7 +96,7 @@ func (m *Manager) Logout(ctx context.Context, w http.ResponseWriter, r *http.Req
 			return err
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "bru_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "bru_session", Value: "", Path: "/", HttpOnly: true, Secure: r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"), SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	return nil
 }
 
@@ -95,9 +114,15 @@ func (m *Manager) Require(next http.Handler) http.Handler {
 			 FROM user_sessions s JOIN users u ON u.id=s.user_id
 			 WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active AND u.deleted_at IS NULL`,
 			tokenHash[:]).Scan(&session.UserID, &session.Username, &session.Expires)
-		if err != nil {
-			_, _ = m.pool.Exec(r.Context(), `DELETE FROM user_sessions WHERE token_hash=$1 AND expires_at<=now()`, tokenHash[:])
+		if errors.Is(err, pgx.ErrNoRows) {
+			if _, deleteErr := m.pool.Exec(r.Context(), `DELETE FROM user_sessions WHERE token_hash=$1 AND expires_at<=now()`, tokenHash[:]); deleteErr != nil {
+				slog.Error("failed to remove expired session", "error", deleteErr)
+			}
 			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "session validation failed")
 			return
 		}
 		ctx := context.WithValue(r.Context(), sessionContextKey{}, session)
@@ -135,24 +160,27 @@ func RequirePermission(pool *pgxpool.Pool, permission string, next http.Handler)
 }
 
 func (m *Manager) Session(r *http.Request) (Session, bool) {
-	session, ok := r.Context().Value(sessionContextKey{}).(Session)
+	return SessionFromContext(r.Context())
+}
+
+func SessionFromContext(ctx context.Context) (Session, bool) {
+	session, ok := ctx.Value(sessionContextKey{}).(Session)
 	return session, ok
 }
 
 type sessionContextKey struct{}
 
-func (m *Manager) recordLogin(ctx context.Context, userID *string, username string, success bool, ipAddress, userAgent string) {
+func (m *Manager) recordLogin(ctx context.Context, userID *string, username string, success bool, ipAddress, userAgent string) error {
 	if userID == nil {
-		if _, err := m.pool.Exec(ctx,
+		_, err := m.pool.Exec(ctx,
 			`INSERT INTO login_history(username, success, ip_address, user_agent) VALUES($1,$2,$3,$4)`,
-			username, success, ipAddress, userAgent); err != nil {
-			return
-		}
-		return
+			username, success, ipAddress, userAgent)
+		return err
 	}
-	_, _ = m.pool.Exec(ctx,
+	_, err := m.pool.Exec(ctx,
 		`INSERT INTO login_history(user_id, username, success, ip_address, user_agent) VALUES($1::uuid,$2,$3,$4,$5)`,
 		*userID, username, success, ipAddress, userAgent)
+	return err
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

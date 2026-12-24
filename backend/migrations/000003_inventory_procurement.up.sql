@@ -340,12 +340,16 @@ INSERT INTO transaction_purposes(name_en, name_ar, code, description) VALUES
 ('Repair','إصلاح','REPAIR','Repair and maintenance')
 ON CONFLICT DO NOTHING;
 
+INSERT INTO permissions(code,name)
+VALUES('master.read','Read master data')
+ON CONFLICT(code) DO NOTHING;
+
 INSERT INTO role_permissions(role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r CROSS JOIN permissions p
 WHERE (r.code='administrator')
-   OR (r.code='store_manager' AND p.code IN ('inventory.read','inventory.manage','procurement.read','master.manage','audit.read'))
-   OR (r.code='store_officer' AND p.code IN ('inventory.read','inventory.manage','master.manage'))
-   OR (r.code='procurement_officer' AND p.code IN ('inventory.read','procurement.read','procurement.manage','master.manage'))
-   OR (r.code='auditor' AND p.code IN ('inventory.read','procurement.read','audit.read'))
+   OR (r.code='store_manager' AND p.code IN ('inventory.read','inventory.manage','procurement.read','master.read','master.manage','audit.read'))
+   OR (r.code='store_officer' AND p.code IN ('inventory.read','inventory.manage','master.read','master.manage'))
+   OR (r.code='procurement_officer' AND p.code IN ('inventory.read','procurement.read','procurement.manage','master.read','master.manage'))
+   OR (r.code='auditor' AND p.code IN ('inventory.read','procurement.read','master.read','audit.read'))
 ON CONFLICT DO NOTHING;
