@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bru_store}
+      POSTGRES_USER: ${POSTGRES_USER:-bru_store}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bru_store}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bru_store} -d ${POSTGRES_DB:-bru_store}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      HTTP_PORT: 8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-bru_store}:${POSTGRES_PASSWORD:-bru_store}@postgres:5432/${POSTGRES_DB:-bru_store}?sslmode=disable
+      MIGRATIONS_URL: file:///migrations
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      VITE_API_BASE_URL: /api
+    depends_on:
+      - backend
+    ports:
+      - "5173:80"
+
+volumes:
+  postgres_data:
