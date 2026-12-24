@@ -237,3 +237,30 @@ CREATE TABLE transaction_purposes (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at TIMESTAMPTZ
 );
+
+INSERT INTO roles(code, name, description)
+VALUES
+    ('administrator', 'Administrator', 'Full system administration'),
+    ('store_manager', 'Store Manager', 'Manages inventory and store operations'),
+    ('store_officer', 'Store Officer', 'Processes stock transactions'),
+    ('procurement_officer', 'Procurement Officer', 'Manages purchasing'),
+    ('auditor', 'Read-only Auditor', 'Reviews records without modification')
+ON CONFLICT(code) DO NOTHING;
+
+INSERT INTO permissions(code, name)
+VALUES
+    ('inventory.read', 'Read inventory'),
+    ('inventory.manage', 'Manage inventory'),
+    ('procurement.read', 'Read procurement'),
+    ('procurement.manage', 'Manage procurement'),
+    ('master.manage', 'Manage master data'),
+    ('users.manage', 'Manage users'),
+    ('audit.read', 'Read audit logs')
+ON CONFLICT(code) DO NOTHING;
+
+INSERT INTO role_permissions(role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+CROSS JOIN permissions p
+WHERE r.code = 'administrator'
+ON CONFLICT DO NOTHING;

@@ -44,6 +44,15 @@ body {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
+.login-page {
+  min-height: 100vh;
+  background: #eef2f6;
+}
+
+.login-card {
+  width: min(420px, calc(100% - 32px));
+}
+
 @media (max-width: 768px) {
   .app-shell {
     grid-template-columns: 1fr;
